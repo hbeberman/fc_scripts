@@ -88,9 +88,13 @@ function copy_from_buildcache() {
     local where_to="$2"
 
     mkdir -p "$where_to"
-    curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
-        --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-        --remote-name --output-dir "${where_to}" "https://${BUILDCACHE_SERVER}/${what}" 
+    if [[ -n "${BUILDCACHE_LOCAL_PATH:-}" ]]; then
+        cp "${BUILDCACHE_LOCAL_PATH}/${what}" "${where_to}/"
+    else
+        curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
+            --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+            --remote-name --output-dir "${where_to}" "https://${BUILDCACHE_SERVER}/${what}"
+    fi
 }
 # --
 
@@ -106,10 +110,14 @@ function copy_dir_from_buildcache() {
     local remote_path="${BUILDCACHE_PATH_PREFIX}/$1"
     local local_path="$2"
 
-    local sshcmd="$(gen_sshcmd)"
     mkdir -p "${local_path}"
-    rsync --partial -a -e "${sshcmd}" "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}:${remote_path}" \
-        "${local_path}"
+    if [[ -n "${BUILDCACHE_LOCAL_PATH:-}" ]]; then
+        rsync --partial -a "${BUILDCACHE_LOCAL_PATH}/${remote_path}" "${local_path}"
+    else
+        local sshcmd="$(gen_sshcmd)"
+        rsync --partial -a -e "${sshcmd}" "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}:${remote_path}" \
+            "${local_path}"
+    fi
 }
 
 # --
@@ -118,13 +126,18 @@ function copy_to_buildcache() {
     local remote_path="${BUILDCACHE_PATH_PREFIX}/$1"
     shift
 
-    local sshcmd="$(gen_sshcmd)"
+    if [[ -n "${BUILDCACHE_LOCAL_PATH:-}" ]]; then
+        mkdir -p "${BUILDCACHE_LOCAL_PATH}/${remote_path}"
+        rsync --partial -a "$@" "${BUILDCACHE_LOCAL_PATH}/${remote_path}"
+    else
+        local sshcmd="$(gen_sshcmd)"
 
-    $sshcmd "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}" \
-        "mkdir -p ${remote_path}"
+        $sshcmd "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}" \
+            "mkdir -p ${remote_path}"
 
-    rsync --partial -a -e "${sshcmd}" "$@" \
-        "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}:${remote_path}"
+        rsync --partial -a -e "${sshcmd}" "$@" \
+            "${BUILDCACHE_USER}@${BUILDCACHE_SERVER}:${remote_path}"
+    fi
 }
 # --
 
@@ -200,8 +213,6 @@ function docker_image_from_buildcache() {
     local compr="${3:-zst}"
     local tgz="${name}-${version}.tar.${compr}"
     local id_file="${name}-${version}.id"
-    local id_file_url="https://${BUILDCACHE_SERVER}/containers/${version}/${id_file}"
-    local id_file_url_release="https://mirror.release.flatcar-linux.net/containers/${version}/${id_file}"
 
     local local_image=""
     if image_exists_locally "${name}" "${version}" ; then
@@ -214,13 +225,20 @@ function docker_image_from_buildcache() {
         local image_id=""
         image_id=$($docker image inspect "${local_image}" | jq -r '.[].Id' | sed 's/^sha256://')
         local remote_id=""
-        remote_id=$(curl --fail --silent --show-error --location --retry-delay 1 \
-                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-                    "${id_file_url}" \
-                    || curl --fail --silent --show-error --location --retry-delay 1 \
-                    --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-                    "${id_file_url_release}" \
-                    || echo "not found")
+        if [[ -n "${BUILDCACHE_LOCAL_PATH:-}" ]]; then
+            local id_file_path="${BUILDCACHE_LOCAL_PATH}/${BUILDCACHE_PATH_PREFIX}/containers/${version}/${id_file}"
+            remote_id=$(cat "${id_file_path}" 2>/dev/null || echo "not found")
+        else
+            local id_file_url="https://${BUILDCACHE_SERVER}/containers/${version}/${id_file}"
+            local id_file_url_release="https://mirror.release.flatcar-linux.net/containers/${version}/${id_file}"
+            remote_id=$(curl --fail --silent --show-error --location --retry-delay 1 \
+                        --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+                        "${id_file_url}" \
+                        || curl --fail --silent --show-error --location --retry-delay 1 \
+                        --retry 60 --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+                        "${id_file_url_release}" \
+                        || echo "not found")
+        fi
         if [ "${image_id}" = "${remote_id}" ]; then
           echo "Local image is up-to-date" >&2
           return
@@ -228,21 +246,26 @@ function docker_image_from_buildcache() {
         echo "Local image outdated, downloading..." >&2
     fi
 
-    # First try bincache then release to allow a bincache overwrite
-    local url="https://${BUILDCACHE_SERVER}/containers/${version}/${tgz}"
-    local url_release="https://mirror.release.flatcar-linux.net/containers/${version}/${tgz}"
+    if [[ -n "${BUILDCACHE_LOCAL_PATH:-}" ]]; then
+        local local_tgz="${BUILDCACHE_LOCAL_PATH}/${BUILDCACHE_PATH_PREFIX}/containers/${version}/${tgz}"
+        zstd -d -c "${local_tgz}" | $docker load
+    else
+        # First try bincache then release to allow a bincache overwrite
+        local url="https://${BUILDCACHE_SERVER}/containers/${version}/${tgz}"
+        local url_release="https://mirror.release.flatcar-linux.net/containers/${version}/${tgz}"
 
-    curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
-        --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-        --remote-name "${url}" \
-        || curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
-        --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
-        --remote-name "${url_release}"
+        curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
+            --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+            --remote-name "${url}" \
+            || curl --fail --silent --show-error --location --retry-delay 1 --retry 60 \
+            --retry-connrefused --retry-max-time 60 --connect-timeout 20 \
+            --remote-name "${url_release}"
 
-    # zstd can handle zlib as well :)
-    zstd -d -c ${tgz} | $docker load
+        # zstd can handle zlib as well :)
+        zstd -d -c ${tgz} | $docker load
 
-    rm "${tgz}"
+        rm "${tgz}"
+    fi
 }
 # --
 
